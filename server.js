@@ -1,0 +1,584 @@
+// claude-bridge-mcp
+// A small MCP server (Streamable HTTP) that gives Claude scoped access to ONE project folder:
+//   - read / write / edit / delete files inside the folder
+//   - run allow-listed commands (git, node, npm, ...) with background-job support
+// It listens on 127.0.0.1 only and requires "Authorization: Bearer <MCP_TOKEN>" on every request.
+
+import express from "express";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import fssync from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn } from "node:child_process";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+
+// ---------------------------------------------------------------- config
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+// Tiny .env loader (KEY=VALUE per line). Real environment variables win.
+function loadDotEnv(file) {
+  if (!fssync.existsSync(file)) return;
+  for (const raw of fssync.readFileSync(file, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const i = line.indexOf("=");
+    if (i < 1) continue;
+    const key = line.slice(0, i).trim();
+    let val = line.slice(i + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = val;
+  }
+}
+loadDotEnv(path.join(here, ".env"));
+
+function fatal(msg) {
+  console.error(`[config error] ${msg}`);
+  process.exit(1);
+}
+
+// A stray failure in one request must never take the whole connector down.
+process.on("uncaughtException", (e) => console.error("uncaughtException:", e));
+process.on("unhandledRejection", (e) => console.error("unhandledRejection:", e));
+
+const TOKEN = process.env.MCP_TOKEN || "";
+if (TOKEN.length < 32) fatal("MCP_TOKEN must be set and at least 32 characters long.");
+if (!process.env.PROJECT_DIR) fatal("PROJECT_DIR must be set (the only folder Claude may touch).");
+
+let ROOT;
+try {
+  ROOT = fssync.realpathSync(path.resolve(process.env.PROJECT_DIR));
+  if (!fssync.statSync(ROOT).isDirectory()) throw new Error("not a directory");
+} catch (e) {
+  fatal(`PROJECT_DIR is not a usable folder: ${e.message}`);
+}
+
+const PORT = Number(process.env.PORT || 8484);
+const HOST = "127.0.0.1"; // hard-coded on purpose: only the Cloudflare tunnel should reach this
+const ALLOW_ENV_FILES = process.env.ALLOW_ENV_FILES === "1";
+
+const DEFAULT_ALLOWED = ["git", "node", "npm", "npx", "python", "python3", "pip", "pip3"];
+const ALLOWED = new Set(
+  (process.env.ALLOWED_COMMANDS || DEFAULT_ALLOWED.join(","))
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
+const MAX_READ_BYTES = 2 * 1024 * 1024;
+const MAX_WRITE_BYTES = 2 * 1024 * 1024;
+const MAX_JOB_OUTPUT = 200_000; // characters kept per job
+const MAX_RESPONSE_CHARS = 20_000; // characters returned per tool call
+const MAX_WAIT_SECONDS = 25; // claude.ai gives up on long tool calls, so we never block longer
+const SKIP_DIRS = new Set(["node_modules", ".git", "__pycache__", ".venv", "venv", ".next", "dist", "build"]);
+
+// ---------------------------------------------------------------- path safety
+function isOutside(rel) {
+  return rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel);
+}
+
+function resolveInside(rel = ".") {
+  if (typeof rel !== "string" || rel.includes("\0")) throw new Error("Invalid path");
+  const abs = path.resolve(ROOT, rel);
+  if (isOutside(path.relative(ROOT, abs))) throw new Error("Path escapes the project folder");
+  // Follow symlinks on the nearest existing ancestor so a link cannot lead outside.
+  let probe = abs;
+  while (!fssync.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  const real = fssync.realpathSync(probe);
+  if (isOutside(path.relative(ROOT, real))) throw new Error("Path escapes the project folder (symlink)");
+  return abs;
+}
+
+function relFromRoot(abs) {
+  return path.relative(ROOT, abs) || ".";
+}
+
+function assertReadable(abs) {
+  if (!ALLOW_ENV_FILES && path.basename(abs).toLowerCase().startsWith(".env")) {
+    throw new Error("Access to .env files is disabled (set ALLOW_ENV_FILES=1 to allow).");
+  }
+}
+
+function assertWritable(abs) {
+  assertReadable(abs);
+  const parts = path.relative(ROOT, abs).split(path.sep);
+  if (parts.includes(".git")) throw new Error("Writing inside .git is not allowed.");
+}
+
+// ---------------------------------------------------------------- command policy
+const GIT_BLOCKED_SUBCOMMANDS = new Set(["difftool", "mergetool", "filter-branch", "daemon", "instaweb", "credential"]);
+const GIT_BLOCKED_FLAGS = ["--exec", "--exec-path", "--upload-pack", "--receive-pack", "--config-env", "--git-dir", "--work-tree"];
+const GIT_FORCE_FLAGS = new Set(["-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete"]);
+
+function validateCommand(command, args) {
+  if (typeof command !== "string" || /[\\/]/.test(command) || command.includes("\0")) {
+    throw new Error("Command must be a bare program name (no paths).");
+  }
+  const name = command.toLowerCase().replace(/\.exe$/, "");
+  if (!ALLOWED.has(name)) {
+    throw new Error(`Command "${command}" is not allowed. Allowed: ${[...ALLOWED].join(", ")}`);
+  }
+  for (const a of args) {
+    if (typeof a !== "string" || a.includes("\0")) throw new Error("Invalid argument.");
+  }
+  if (name === "git") {
+    const sub = args.findIndex((a) => !a.startsWith("-"));
+    const globalOpts = sub === -1 ? args : args.slice(0, sub);
+    if (globalOpts.length) throw new Error("git global options (e.g. -c, -C) are not allowed; put options after the subcommand.");
+    if (sub === -1) return name;
+    const subcmd = args[sub];
+    const rest = args.slice(sub + 1);
+    if (GIT_BLOCKED_SUBCOMMANDS.has(subcmd)) throw new Error(`git ${subcmd} is not allowed.`);
+    if (subcmd === "config") {
+      const readOnly = rest.some((a) => ["--get", "--get-all", "--list", "-l"].includes(a));
+      if (!readOnly) throw new Error("git config is read-only here (--get / --list).");
+    }
+    if (rest.some((a) => GIT_BLOCKED_FLAGS.some((f) => a === f || a.startsWith(f + "="))) || rest.some((a) => a.includes("ext::"))) {
+      throw new Error("That git option is not allowed.");
+    }
+    if (subcmd === "push" && rest.some((a) => GIT_FORCE_FLAGS.has(a) || a.startsWith("+"))) {
+      throw new Error("Force-push / delete via push is not allowed.");
+    }
+  }
+  return name;
+}
+
+// On Windows, npm/npx are .cmd files which cannot be spawned safely without a shell,
+// so we run their JS entry points with the current node binary instead.
+function resolveExecutable(name, command) {
+  if (name === "node") return { file: process.execPath, prefix: [] };
+  if (process.platform === "win32" && (name === "npm" || name === "npx")) {
+    const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", `${name}-cli.js`);
+    if (!fssync.existsSync(cli)) throw new Error(`Could not find ${name}-cli.js next to node.exe`);
+    return { file: process.execPath, prefix: [cli] };
+  }
+  return { file: command, prefix: [] };
+}
+
+// ---------------------------------------------------------------- jobs
+const jobs = new Map();
+const MAX_JOBS = 30;
+
+function appendOutput(job, chunk) {
+  job.output += chunk.toString("utf8");
+  if (job.output.length > MAX_JOB_OUTPUT) job.output = job.output.slice(-MAX_JOB_OUTPUT);
+}
+
+function killTree(job) {
+  const child = job.proc;
+  if (!child || child.pid === undefined || job.done) return;
+  const fallback = () => {
+    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+  };
+  if (process.platform === "win32") {
+    // Use the absolute path (PATH may not contain System32) and ALWAYS handle errors:
+    // an unhandled 'error' event on this child would crash the whole server.
+    const root = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+    const taskkill = path.join(root, "System32", "taskkill.exe");
+    try {
+      const k = spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      k.on("error", fallback);
+      k.on("close", (code) => {
+        if (code !== 0) fallback();
+      });
+    } catch {
+      fallback();
+    }
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      fallback();
+    }
+  }
+}
+
+function startJob({ command, args, cwd, timeoutSeconds }) {
+  const name = validateCommand(command, args);
+  const { file, prefix } = resolveExecutable(name, command);
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  delete env.MCP_TOKEN; // never hand the connector secret to child processes
+
+  const job = {
+    id: crypto.randomBytes(4).toString("hex"),
+    cmd: [command, ...args].join(" "),
+    cwd: relFromRoot(cwd),
+    started: Date.now(),
+    output: "",
+    done: false,
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    waiters: [],
+    proc: null,
+  };
+
+  const child = spawn(file, [...prefix, ...args], {
+    cwd,
+    env,
+    shell: false,
+    windowsHide: true,
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  job.proc = child;
+  child.stdout.on("data", (d) => appendOutput(job, d));
+  child.stderr.on("data", (d) => appendOutput(job, d));
+
+  const finish = (code, signal) => {
+    if (job.done) return;
+    job.done = true;
+    job.exitCode = code;
+    job.signal = signal;
+    job.finished = Date.now();
+    clearTimeout(timer);
+    for (const w of job.waiters.splice(0)) w();
+  };
+  child.on("error", (err) => {
+    appendOutput(job, `\n[spawn error] ${err.message}\n`);
+    finish(-1, null);
+  });
+  child.on("close", (code, signal) => finish(code, signal));
+
+  const timer = setTimeout(() => {
+    job.timedOut = true;
+    killTree(job);
+  }, timeoutSeconds * 1000);
+
+  jobs.set(job.id, job);
+  // Keep memory bounded: drop the oldest finished jobs.
+  if (jobs.size > MAX_JOBS) {
+    for (const [id, j] of jobs) {
+      if (j.done) jobs.delete(id);
+      if (jobs.size <= MAX_JOBS) break;
+    }
+  }
+  return job;
+}
+
+function waitForJob(job, seconds) {
+  if (job.done) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, Math.min(seconds, MAX_WAIT_SECONDS) * 1000);
+    job.waiters.push(() => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+}
+
+function describeJob(job, tailChars = MAX_RESPONSE_CHARS) {
+  const secs = Math.round(((job.finished || Date.now()) - job.started) / 1000);
+  let status;
+  if (!job.done) status = `RUNNING (job_id: ${job.id}, ${secs}s elapsed) - call job_output to check again`;
+  else if (job.timedOut) status = `KILLED after timeout (job_id: ${job.id}, ${secs}s)`;
+  else if (job.signal) status = `ENDED by signal ${job.signal} (job_id: ${job.id})`;
+  else status = `FINISHED with exit code ${job.exitCode} (job_id: ${job.id}, ${secs}s)`;
+  let out = job.output;
+  let note = "";
+  if (out.length > tailChars) {
+    out = out.slice(-tailChars);
+    note = `(showing last ${tailChars} characters)\n`;
+  }
+  return `$ ${job.cmd}\n[cwd: ${job.cwd}]\nstatus: ${status}\n--- output ---\n${note}${out || "(no output yet)"}`;
+}
+
+// ---------------------------------------------------------------- tools
+const text = (t, isError = false) => ({ content: [{ type: "text", text: t }], ...(isError ? { isError: true } : {}) });
+const wrap = (fn) => async (args) => {
+  try {
+    return await fn(args);
+  } catch (e) {
+    return text(`Error: ${e.message}`, true);
+  }
+};
+
+async function walk(dir, depth, maxDepth, out, indent) {
+  if (out.length >= 500) return;
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+  for (const e of entries) {
+    if (out.length >= 500) {
+      out.push(`${indent}... (truncated at 500 entries)`);
+      return;
+    }
+    if (e.isDirectory()) {
+      if (SKIP_DIRS.has(e.name)) {
+        out.push(`${indent}${e.name}/  (skipped)`);
+        continue;
+      }
+      out.push(`${indent}${e.name}/`);
+      if (depth < maxDepth) await walk(path.join(dir, e.name), depth + 1, maxDepth, out, indent + "  ");
+    } else if (e.isSymbolicLink()) {
+      out.push(`${indent}${e.name}  (symlink, not followed)`);
+    } else {
+      const size = (await fs.stat(path.join(dir, e.name))).size;
+      out.push(`${indent}${e.name}  (${size} B)`);
+    }
+  }
+}
+
+function buildServer() {
+  const server = new McpServer(
+    { name: "claude-bridge-mcp", version: "1.0.0" },
+    {
+      instructions:
+        `You have scoped access to one project folder on the user's own computer (${path.basename(ROOT)}). ` +
+        `All paths are relative to that folder. Use list_files/read_file/write_file/edit_file to work on code, ` +
+        `and run_command to run allowed programs (git, node, npm, python...). Commands that take longer than a few ` +
+        `seconds keep running as background jobs: poll them with job_output. Never print or request secrets.`,
+    }
+  );
+
+  server.registerTool(
+    "environment_info",
+    {
+      description: "Show the project folder name, OS, Node version and which commands are allowed.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {},
+    },
+    wrap(async () =>
+      text(
+        [
+          `project folder: ${path.basename(ROOT)}`,
+          `platform: ${process.platform}`,
+          `node: ${process.version}`,
+          `allowed commands: ${[...ALLOWED].join(", ")}`,
+          `.env access: ${ALLOW_ENV_FILES ? "enabled" : "disabled"}`,
+        ].join("\n")
+      )
+    )
+  );
+
+  server.registerTool(
+    "list_files",
+    {
+      description: "List files and folders under a path (default: project root). node_modules, .git and similar are skipped.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        path: z.string().optional().describe("Folder relative to the project root. Default '.'"),
+        depth: z.number().int().min(1).max(6).optional().describe("How many levels to show. Default 2"),
+      },
+    },
+    wrap(async ({ path: p = ".", depth = 2 }) => {
+      const abs = resolveInside(p);
+      if (!(await fs.stat(abs)).isDirectory()) throw new Error("Not a folder");
+      const out = [];
+      await walk(abs, 1, depth, out, "");
+      return text(`${relFromRoot(abs)}/\n${out.join("\n") || "(empty)"}`);
+    })
+  );
+
+  server.registerTool(
+    "read_file",
+    {
+      description: "Read a UTF-8 text file. Optionally pass start_line/end_line (1-based, inclusive) for large files.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        path: z.string().describe("File path relative to the project root"),
+        start_line: z.number().int().min(1).optional(),
+        end_line: z.number().int().min(1).optional(),
+      },
+    },
+    wrap(async ({ path: p, start_line, end_line }) => {
+      const abs = resolveInside(p);
+      assertReadable(abs);
+      const st = await fs.stat(abs);
+      if (!st.isFile()) throw new Error("Not a file");
+      if (st.size > MAX_READ_BYTES) throw new Error(`File is ${st.size} bytes; limit is ${MAX_READ_BYTES}.`);
+      let content = await fs.readFile(abs, "utf8");
+      if (start_line || end_line) {
+        const lines = content.split("\n");
+        const s = (start_line || 1) - 1;
+        const e = end_line || lines.length;
+        content = `[lines ${s + 1}-${Math.min(e, lines.length)} of ${lines.length}]\n` + lines.slice(s, e).join("\n");
+      }
+      if (content.length > MAX_RESPONSE_CHARS * 5) {
+        content = content.slice(0, MAX_RESPONSE_CHARS * 5) + "\n[truncated - use start_line/end_line to read the rest]";
+      }
+      return text(content);
+    })
+  );
+
+  server.registerTool(
+    "write_file",
+    {
+      description: "Create or overwrite a text file (parent folders are created). Not allowed inside .git or for .env files.",
+      annotations: { destructiveHint: true },
+      inputSchema: {
+        path: z.string().describe("File path relative to the project root"),
+        content: z.string().describe("Full file content"),
+      },
+    },
+    wrap(async ({ path: p, content }) => {
+      const abs = resolveInside(p);
+      assertWritable(abs);
+      if (Buffer.byteLength(content, "utf8") > MAX_WRITE_BYTES) throw new Error("Content too large");
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, content, "utf8");
+      return text(`Wrote ${relFromRoot(abs)} (${Buffer.byteLength(content, "utf8")} bytes)`);
+    })
+  );
+
+  server.registerTool(
+    "edit_file",
+    {
+      description: "Replace text in an existing file. old_str must match exactly once unless replace_all is true.",
+      annotations: { destructiveHint: true },
+      inputSchema: {
+        path: z.string(),
+        old_str: z.string().min(1),
+        new_str: z.string(),
+        replace_all: z.boolean().optional(),
+      },
+    },
+    wrap(async ({ path: p, old_str, new_str, replace_all = false }) => {
+      const abs = resolveInside(p);
+      assertWritable(abs);
+      const original = await fs.readFile(abs, "utf8");
+      const count = original.split(old_str).length - 1;
+      if (count === 0) throw new Error("old_str not found");
+      if (count > 1 && !replace_all) throw new Error(`old_str occurs ${count} times; make it unique or set replace_all`);
+      await fs.writeFile(abs, original.split(old_str).join(new_str), "utf8");
+      return text(`Edited ${relFromRoot(abs)} (${count} replacement${count > 1 ? "s" : ""})`);
+    })
+  );
+
+  server.registerTool(
+    "delete_file",
+    {
+      description: "Delete a single file (not folders).",
+      annotations: { destructiveHint: true },
+      inputSchema: { path: z.string() },
+    },
+    wrap(async ({ path: p }) => {
+      const abs = resolveInside(p);
+      assertWritable(abs);
+      if (!(await fs.lstat(abs)).isFile()) throw new Error("Only regular files can be deleted");
+      await fs.unlink(abs);
+      return text(`Deleted ${relFromRoot(abs)}`);
+    })
+  );
+
+  server.registerTool(
+    "run_command",
+    {
+      description:
+        "Run an allow-listed program inside the project folder, e.g. command='git', args=['status']. " +
+        "No shell is used, so pass each argument separately. If it does not finish within wait_seconds it keeps " +
+        "running as a background job; use job_output with the returned job_id.",
+      annotations: { destructiveHint: true },
+      inputSchema: {
+        command: z.string().describe("Program name only, e.g. git, node, npm, python"),
+        args: z.array(z.string()).optional().describe("Arguments, one per array item"),
+        cwd: z.string().optional().describe("Sub-folder relative to project root. Default '.'"),
+        wait_seconds: z.number().min(0).max(MAX_WAIT_SECONDS).optional().describe(`How long to wait for completion (max ${MAX_WAIT_SECONDS}). Default 20`),
+        timeout_seconds: z.number().min(1).max(3600).optional().describe("Kill the process after this long. Default 900"),
+      },
+    },
+    wrap(async ({ command, args = [], cwd = ".", wait_seconds = 20, timeout_seconds = 900 }) => {
+      const dir = resolveInside(cwd);
+      if (!(await fs.stat(dir)).isDirectory()) throw new Error("cwd is not a folder");
+      const job = startJob({ command, args, cwd: dir, timeoutSeconds: timeout_seconds });
+      await waitForJob(job, wait_seconds);
+      return text(describeJob(job));
+    })
+  );
+
+  server.registerTool(
+    "job_output",
+    {
+      description: "Check a background job started by run_command. Waits up to wait_seconds for it to finish.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        job_id: z.string(),
+        wait_seconds: z.number().min(0).max(MAX_WAIT_SECONDS).optional().describe("Default 10"),
+        tail_chars: z.number().int().min(200).max(MAX_RESPONSE_CHARS).optional(),
+      },
+    },
+    wrap(async ({ job_id, wait_seconds = 10, tail_chars }) => {
+      const job = jobs.get(job_id);
+      if (!job) throw new Error("Unknown job_id (it may have been cleaned up)");
+      await waitForJob(job, wait_seconds);
+      return text(describeJob(job, tail_chars));
+    })
+  );
+
+  server.registerTool(
+    "job_stop",
+    {
+      description: "Stop a running background job (kills the process tree).",
+      annotations: { destructiveHint: true },
+      inputSchema: { job_id: z.string() },
+    },
+    wrap(async ({ job_id }) => {
+      const job = jobs.get(job_id);
+      if (!job) throw new Error("Unknown job_id");
+      killTree(job);
+      await waitForJob(job, 3);
+      return text(describeJob(job, 2000));
+    })
+  );
+
+  return server;
+}
+
+// ---------------------------------------------------------------- http
+const sha = (s) => crypto.createHash("sha256").update(s).digest();
+
+function auth(req, res, next) {
+  const m = /^Bearer (.+)$/i.exec(req.headers.authorization || "");
+  const ok = m && crypto.timingSafeEqual(sha(m[1]), sha(TOKEN));
+  if (!ok) {
+    console.warn(`${new Date().toISOString()} DENIED ${req.method} ${req.path}`);
+    res.status(401).set("WWW-Authenticate", "Bearer").json({ error: "unauthorized" });
+    return;
+  }
+  next();
+}
+
+const app = express();
+app.disable("x-powered-by");
+
+app.post("/mcp", auth, express.json({ limit: "5mb" }), async (req, res) => {
+  const msg = req.body || {};
+  console.log(`${new Date().toISOString()} ${msg.method || "?"} ${msg.params?.name || ""}`);
+  const server = buildServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => {
+    transport.close();
+    server.close();
+  });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (e) {
+    console.error("request error:", e);
+    if (!res.headersSent) {
+      res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" }, id: null });
+    }
+  }
+});
+
+const methodNotAllowed = (req, res) =>
+  res.status(405).set("Allow", "POST").json({
+    jsonrpc: "2.0",
+    error: { code: -32000, message: "Method not allowed (stateless server: use POST /mcp)" },
+    id: null,
+  });
+app.get("/mcp", auth, methodNotAllowed);
+app.delete("/mcp", auth, methodNotAllowed);
+
+app.listen(PORT, HOST, () => {
+  console.log(`claude-bridge-mcp listening on http://${HOST}:${PORT}/mcp`);
+  console.log(`project folder : ${ROOT}`);
+  console.log(`allowed commands: ${[...ALLOWED].join(", ")}`);
+});
