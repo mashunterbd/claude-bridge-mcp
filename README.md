@@ -6,6 +6,17 @@ Claude can read and edit your code, run `git`, `node`, `npm` and `python`, and p
 
 You set it up **once**. After that, connecting a new project takes a single command.
 
+## Two ways to run it
+
+| | Way 1: Local (your PC) | Way 2: Cloud (MCPize) |
+|---|---|---|
+| Agent works in | A folder on your computer | A temporary cloud workspace |
+| Guide | This README, then [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) | **[docs/MCPIZE.md](docs/MCPIZE.md)** |
+| Needs your PC on | Yes | No |
+| Needs a domain or tunnel | Yes | No |
+
+The rest of this README describes **Way 1**. For the cloud route, jump straight to [docs/MCPIZE.md](docs/MCPIZE.md).
+
 ---
 
 ## How it works

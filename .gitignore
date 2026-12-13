@@ -3,6 +3,8 @@ node_modules/
 .env.*
 !.env.example
 server.log
+.cloud-token
+.mcpize/
 *.log
 .DS_Store
 Thumbs.db

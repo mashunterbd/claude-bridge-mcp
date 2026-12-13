@@ -49,6 +49,7 @@ const TOKEN = process.env.MCP_TOKEN || "";
 if (TOKEN.length < 32) fatal("MCP_TOKEN must be set and at least 32 characters long.");
 if (!process.env.PROJECT_DIR) fatal("PROJECT_DIR must be set (the only folder Claude may touch).");
 
+if (process.env.CLOUD_MODE === "1" && process.env.PROJECT_DIR) fssync.mkdirSync(process.env.PROJECT_DIR, { recursive: true }); // cloud workspace is created on first start
 let ROOT;
 try {
   ROOT = fssync.realpathSync(path.resolve(process.env.PROJECT_DIR));
@@ -58,7 +59,7 @@ try {
 }
 
 const PORT = Number(process.env.PORT || 8484);
-const HOST = "127.0.0.1"; // hard-coded on purpose: only the Cloudflare tunnel should reach this
+const HOST = process.env.CLOUD_MODE === "1" ? "0.0.0.0" : "127.0.0.1"; // local: loopback only (the tunnel reaches it); CLOUD_MODE=1: container must listen on all interfaces
 const ALLOW_ENV_FILES = process.env.ALLOW_ENV_FILES === "1";
 
 const DEFAULT_ALLOWED = ["git", "node", "npm", "npx", "python", "python3", "pip", "pip3"];
@@ -534,21 +535,44 @@ function buildServer() {
 // ---------------------------------------------------------------- http
 const sha = (s) => crypto.createHash("sha256").update(s).digest();
 
-function auth(req, res, next) {
+// The secret may arrive as "Authorization: Bearer <token>" (local use) or as "X-Bridge-Token: <token>"
+// (cloud use, injected by the hosting gateway from a connection credential).
+function tokenOk(req) {
   const m = /^Bearer (.+)$/i.exec(req.headers.authorization || "");
-  const ok = m && crypto.timingSafeEqual(sha(m[1]), sha(TOKEN));
-  if (!ok) {
-    console.warn(`${new Date().toISOString()} DENIED ${req.method} ${req.path}`);
-    res.status(401).set("WWW-Authenticate", "Bearer").json({ error: "unauthorized" });
-    return;
-  }
-  next();
+  const candidates = [m && m[1], req.headers["x-bridge-token"]].filter((v) => typeof v === "string" && v.length > 0);
+  return candidates.some((c) => crypto.timingSafeEqual(sha(c), sha(TOKEN)));
+}
+
+function deny(req, res) {
+  console.warn(`${new Date().toISOString()} DENIED ${req.method} ${req.path}`);
+  res.status(401).set("WWW-Authenticate", "Bearer").json({ error: "unauthorized" });
+}
+
+function auth(req, res, next) {
+  if (tokenOk(req)) return next();
+  deny(req, res);
+}
+
+// Cloud only: the hosting platform must be able to list the tools at deploy time without the secret.
+// Only the handshake and the tool list are open (names and schemas, no data). Every tool CALL needs the token.
+const OPEN_METHODS = new Set(["initialize", "notifications/initialized", "tools/list", "ping"]);
+function isDiscoveryOnly(body) {
+  const msgs = Array.isArray(body) ? body : [body];
+  return msgs.length > 0 && msgs.every((m) => m && typeof m === "object" && OPEN_METHODS.has(m.method));
+}
+function authOrDiscovery(req, res, next) {
+  if (tokenOk(req)) return next();
+  if (process.env.CLOUD_MODE === "1" && isDiscoveryOnly(req.body)) return next();
+  deny(req, res);
 }
 
 const app = express();
 app.disable("x-powered-by");
 
-app.post("/mcp", auth, express.json({ limit: "5mb" }), async (req, res) => {
+// Liveness probe for hosting platforms. Public on purpose and reveals nothing.
+app.get("/health", (req, res) => res.json({ status: "ok" }));
+
+app.post("/mcp", express.json({ limit: "5mb" }), authOrDiscovery, async (req, res) => {
   const msg = req.body || {};
   console.log(`${new Date().toISOString()} ${msg.method || "?"} ${msg.params?.name || ""}`);
   const server = buildServer();

@@ -10,6 +10,7 @@
     "start": "node server.js",
     "verify": "node verify.js",
     "check-url": "node scripts/check-url.js",
+    "cloud:token": "node scripts/cloud-token.js",
     "test": "node test.js"
   },
   "engines": {
