@@ -3,6 +3,7 @@
 //   - read / write / edit / delete files inside the folder
 //   - run allow-listed commands (git, node, npm, ...) with background-job support
 // It listens on 127.0.0.1 only and requires "Authorization: Bearer <MCP_TOKEN>" on every request.
+// Cloud mode (CLOUD_MODE=1): every user brings their OWN token and gets a private workspace folder.
 
 import express from "express";
 import crypto from "node:crypto";
@@ -11,6 +12,7 @@ import fssync from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -45,18 +47,26 @@ function fatal(msg) {
 process.on("uncaughtException", (e) => console.error("uncaughtException:", e));
 process.on("unhandledRejection", (e) => console.error("unhandledRejection:", e));
 
+const CLOUD = process.env.CLOUD_MODE === "1";
+// Local mode: one shared secret (MCP_TOKEN). Cloud mode: per-user tokens, so no publisher secret is needed.
 const TOKEN = process.env.MCP_TOKEN || "";
-if (TOKEN.length < 32) fatal("MCP_TOKEN must be set and at least 32 characters long.");
+if (!CLOUD && TOKEN.length < 32) fatal("MCP_TOKEN must be set and at least 32 characters long.");
 if (!process.env.PROJECT_DIR) fatal("PROJECT_DIR must be set (the only folder Claude may touch).");
 
 if (process.env.CLOUD_MODE === "1" && process.env.PROJECT_DIR) fssync.mkdirSync(process.env.PROJECT_DIR, { recursive: true }); // cloud workspace is created on first start
-let ROOT;
+let BASE_ROOT;
 try {
-  ROOT = fssync.realpathSync(path.resolve(process.env.PROJECT_DIR));
-  if (!fssync.statSync(ROOT).isDirectory()) throw new Error("not a directory");
+  BASE_ROOT = fssync.realpathSync(path.resolve(process.env.PROJECT_DIR));
+  if (!fssync.statSync(BASE_ROOT).isDirectory()) throw new Error("not a directory");
 } catch (e) {
   fatal(`PROJECT_DIR is not a usable folder: ${e.message}`);
 }
+
+// Per-request context: which workspace folder and job table the current request may use.
+const als = new AsyncLocalStorage();
+const sharedJobs = new Map();
+const ctx = () => als.getStore() || { root: BASE_ROOT, jobs: sharedJobs };
+const root = () => ctx().root;
 
 const PORT = Number(process.env.PORT || 8484);
 const HOST = process.env.CLOUD_MODE === "1" ? "0.0.0.0" : "127.0.0.1"; // local: loopback only (the tunnel reaches it); CLOUD_MODE=1: container must listen on all interfaces
@@ -83,6 +93,7 @@ function isOutside(rel) {
 }
 
 function resolveInside(rel = ".") {
+  const ROOT = root();
   if (typeof rel !== "string" || rel.includes("\0")) throw new Error("Invalid path");
   const abs = path.resolve(ROOT, rel);
   if (isOutside(path.relative(ROOT, abs))) throw new Error("Path escapes the project folder");
@@ -99,6 +110,7 @@ function resolveInside(rel = ".") {
 }
 
 function relFromRoot(abs) {
+  const ROOT = root();
   return path.relative(ROOT, abs) || ".";
 }
 
@@ -109,6 +121,7 @@ function assertReadable(abs) {
 }
 
 function assertWritable(abs) {
+  const ROOT = root();
   assertReadable(abs);
   const parts = path.relative(ROOT, abs).split(path.sep);
   if (parts.includes(".git")) throw new Error("Writing inside .git is not allowed.");
@@ -165,7 +178,6 @@ function resolveExecutable(name, command) {
 }
 
 // ---------------------------------------------------------------- jobs
-const jobs = new Map();
 const MAX_JOBS = 30;
 
 function appendOutput(job, chunk) {
@@ -203,10 +215,12 @@ function killTree(job) {
 }
 
 function startJob({ command, args, cwd, timeoutSeconds }) {
+  const jobs = ctx().jobs;
   const name = validateCommand(command, args);
   const { file, prefix } = resolveExecutable(name, command);
   const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
   delete env.MCP_TOKEN; // never hand the connector secret to child processes
+  if (CLOUD) env.HOME = root(); // each user's tools get a private home (git / npm config)
 
   const job = {
     id: crypto.randomBytes(4).toString("hex"),
@@ -328,11 +342,12 @@ async function walk(dir, depth, maxDepth, out, indent) {
 }
 
 function buildServer() {
+  const ROOT = root();
   const server = new McpServer(
     { name: "claude-bridge-mcp", version: "1.0.0" },
     {
       instructions:
-        `You have scoped access to one project folder on the user's own computer (${path.basename(ROOT)}). ` +
+        `You have scoped access to one project folder (${CLOUD ? "your private cloud workspace" : path.basename(ROOT) + ", on the user's own computer"}). ` +
         `All paths are relative to that folder. Use list_files/read_file/write_file/edit_file to work on code, ` +
         `and run_command to run allowed programs (git, node, npm, python...). Commands that take longer than a few ` +
         `seconds keep running as background jobs: poll them with job_output. Never print or request secrets.`,
@@ -349,7 +364,7 @@ function buildServer() {
     wrap(async () =>
       text(
         [
-          `project folder: ${path.basename(ROOT)}`,
+          `project folder: ${CLOUD ? "your private cloud workspace" : path.basename(ROOT)}`,
           `platform: ${process.platform}`,
           `node: ${process.version}`,
           `allowed commands: ${[...ALLOWED].join(", ")}`,
@@ -506,7 +521,7 @@ function buildServer() {
       },
     },
     wrap(async ({ job_id, wait_seconds = 10, tail_chars }) => {
-      const job = jobs.get(job_id);
+      const job = ctx().jobs.get(job_id);
       if (!job) throw new Error("Unknown job_id (it may have been cleaned up)");
       await waitForJob(job, wait_seconds);
       return text(describeJob(job, tail_chars));
@@ -521,7 +536,7 @@ function buildServer() {
       inputSchema: { job_id: z.string() },
     },
     wrap(async ({ job_id }) => {
-      const job = jobs.get(job_id);
+      const job = ctx().jobs.get(job_id);
       if (!job) throw new Error("Unknown job_id");
       killTree(job);
       await waitForJob(job, 3);
@@ -535,12 +550,26 @@ function buildServer() {
 // ---------------------------------------------------------------- http
 const sha = (s) => crypto.createHash("sha256").update(s).digest();
 
-// The secret may arrive as "Authorization: Bearer <token>" (local use) or as "X-Bridge-Token: <token>"
-// (cloud use, injected by the hosting gateway from a connection credential).
-function tokenOk(req) {
+// Local mode: the secret must equal MCP_TOKEN, sent as "Authorization: Bearer <token>".
+// Cloud mode (per_user credentials): every user brings their OWN token. It arrives as "X-Bridge-Token: <token>"
+// (injected by the hosting gateway from the user's connection credential) or as "Authorization: Bearer <token>".
+// The server cannot compare it with a stored value, so it checks the format only, and uses a hash of the token as the
+// key of that user's private workspace folder and job list. The token itself is never stored, logged or passed on.
+const USER_TOKEN_RE = /^[A-Za-z0-9._~+\/=-]{32,256}$/;
+
+function tokenCandidates(req) {
+  const h = req.headers["x-bridge-token"];
   const m = /^Bearer (.+)$/i.exec(req.headers.authorization || "");
-  const candidates = [m && m[1], req.headers["x-bridge-token"]].filter((v) => typeof v === "string" && v.length > 0);
-  return candidates.some((c) => crypto.timingSafeEqual(sha(c), sha(TOKEN)));
+  return [typeof h === "string" ? h : null, m && m[1]].filter((v) => typeof v === "string" && v.length > 0);
+}
+
+function tokenOk(req) {
+  const c = tokenCandidates(req);
+  if (!CLOUD) return c.some((v) => crypto.timingSafeEqual(sha(v), sha(TOKEN)));
+  const t = c[0]; // X-Bridge-Token wins over Authorization when both are present
+  if (!t || !USER_TOKEN_RE.test(t)) return false;
+  req.workspaceId = crypto.createHash("sha256").update("claude-bridge-workspace:" + t).digest("hex").slice(0, 32);
+  return true;
 }
 
 function deny(req, res) {
@@ -553,8 +582,8 @@ function auth(req, res, next) {
   deny(req, res);
 }
 
-// Cloud only: the hosting platform must be able to list the tools at deploy time without the secret.
-// Only the handshake and the tool list are open (names and schemas, no data). Every tool CALL needs the token.
+// Cloud only: the hosting platform must be able to list the tools at deploy time without a user token.
+// Only the handshake and the tool list are open (names and schemas, no data). Every tool CALL needs a token.
 const OPEN_METHODS = new Set(["initialize", "notifications/initialized", "tools/list", "ping"]);
 function isDiscoveryOnly(body) {
   const msgs = Array.isArray(body) ? body : [body];
@@ -562,8 +591,24 @@ function isDiscoveryOnly(body) {
 }
 function authOrDiscovery(req, res, next) {
   if (tokenOk(req)) return next();
-  if (process.env.CLOUD_MODE === "1" && isDiscoveryOnly(req.body)) return next();
+  if (CLOUD && isDiscoveryOnly(req.body)) return next();
   deny(req, res);
+}
+
+// Cloud: one private workspace folder + job list per user token (folder name = hash of the token).
+const workspaces = new Map(); // workspaceId -> jobs Map
+const MAX_WORKSPACES = 500;
+function contextFor(req) {
+  if (!CLOUD || !req.workspaceId) return { root: BASE_ROOT, jobs: sharedJobs };
+  let jobsMap = workspaces.get(req.workspaceId);
+  if (!jobsMap) {
+    if (workspaces.size >= MAX_WORKSPACES) throw new Error("too many active workspaces");
+    jobsMap = new Map();
+    workspaces.set(req.workspaceId, jobsMap);
+  }
+  const dir = path.join(BASE_ROOT, "u_" + req.workspaceId);
+  fssync.mkdirSync(dir, { recursive: true });
+  return { root: fssync.realpathSync(dir), jobs: jobsMap };
 }
 
 const app = express();
@@ -572,7 +617,18 @@ app.disable("x-powered-by");
 // Liveness probe for hosting platforms. Public on purpose and reveals nothing.
 app.get("/health", (req, res) => res.json({ status: "ok" }));
 
-app.post("/mcp", express.json({ limit: "5mb" }), authOrDiscovery, async (req, res) => {
+app.post("/mcp", express.json({ limit: "5mb" }), authOrDiscovery, (req, res) => {
+  let c;
+  try {
+    c = contextFor(req);
+  } catch (e) {
+    console.error("workspace error:", e.message);
+    return res.status(503).json({ jsonrpc: "2.0", error: { code: -32603, message: "Server busy" }, id: null });
+  }
+  als.run(c, () => handleMcp(req, res));
+});
+
+async function handleMcp(req, res) {
   const msg = req.body || {};
   console.log(`${new Date().toISOString()} ${msg.method || "?"} ${msg.params?.name || ""}`);
   const server = buildServer();
@@ -590,7 +646,7 @@ app.post("/mcp", express.json({ limit: "5mb" }), authOrDiscovery, async (req, re
       res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" }, id: null });
     }
   }
-});
+}
 
 const methodNotAllowed = (req, res) =>
   res.status(405).set("Allow", "POST").json({
@@ -603,6 +659,6 @@ app.delete("/mcp", auth, methodNotAllowed);
 
 app.listen(PORT, HOST, () => {
   console.log(`claude-bridge-mcp listening on http://${HOST}:${PORT}/mcp`);
-  console.log(`project folder : ${ROOT}`);
+  console.log(`project folder : ${BASE_ROOT}`);
   console.log(`allowed commands: ${[...ALLOWED].join(", ")}`);
 });

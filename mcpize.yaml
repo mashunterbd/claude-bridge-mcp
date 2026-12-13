@@ -1,6 +1,6 @@
 version: 1
 name: claude-bridge
-description: Private workspace bridge for AI agents. Read, edit and run code in a cloud workspace over MCP. Requires a secret token.
+description: Cloud workspace bridge for AI agents. Read, edit and run code in your own private cloud workspace over MCP. Each user brings their own secret token (BRIDGE_TOKEN).
 
 runtime: container
 
@@ -11,20 +11,20 @@ startCommand:
   type: http
   command: node server.js
 
-# Publisher secret (server side). The server only accepts tool calls that carry this value.
-# Generate it with `npm run cloud:token`, then store it with `mcpize secrets set MCP_TOKEN`.
-secrets:
-  - name: MCP_TOKEN
-    required: true
-    description: Secret token (at least 32 characters). Generate it with `npm run cloud:token`.
+# No publisher secrets: every user brings their own token (see credentials below).
+# Do NOT add a secrets block with MCP_TOKEN again. Runtime secrets stay in the container environment
+# regardless of credentials_mode, and the server does not use them in cloud mode.
 
-# Connection credential (client side). Paste the SAME value as MCP_TOKEN when you connect.
-# MCPize sends it to the server in the X-Bridge-Token header on every request.
+# Connection credential (client side, per user). MCPize asks each subscriber for it, stores it against
+# their account and sends it to the server in the X-Bridge-Token header on every request.
+# The server uses a hash of it as the key of that user's private workspace, so keep using the same token.
 credentials_mode: per_user
 credentials:
   - name: BRIDGE_TOKEN
-    required: false
-    description: The same secret token you stored as MCP_TOKEN. Without it, tool calls are refused.
-    placeholder: paste-your-MCP_TOKEN-value
+    required: true
+    description: Your own secret token, 32 to 256 characters (letters, digits and . _ ~ + / = -). It is also the key of your private workspace, so keep it secret and use the same one every time. Generate one with `npm run cloud:token`.
+    docs_url: https://github.com/mashunterbd/claude-bridge-mcp/blob/main/docs/MCPIZE.md
+    pattern: '^[A-Za-z0-9._~+/=-]{32,256}$'
+    placeholder: paste-your-own-token-32-or-more-characters
     mapping:
       header: X-Bridge-Token

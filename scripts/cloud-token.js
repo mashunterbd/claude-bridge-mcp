@@ -21,4 +21,4 @@ if (fs.existsSync(file)) {
 const token = crypto.randomBytes(32).toString("hex"); // 64 hex characters
 fs.writeFileSync(file, token, { mode: 0o600 });
 console.log(`\n  Token saved to ${file} (${token.length} characters, not shown).`);
-console.log("  Use it with:  mcpize secrets set MCP_TOKEN --from-file .cloud-token\n");
+console.log("  Copy it from the file and paste it as BRIDGE_TOKEN when MCPize asks for your connection credential.\n");
