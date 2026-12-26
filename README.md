@@ -1,189 +1,143 @@
 # Claude Bridge MCP
 
-Give Claude (or any MCP-compatible agent) safe, scoped access to a project folder on **your own computer**, straight from the browser.
+A **cross-platform**, self-hosted [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives Claude (or any MCP-compatible AI agent) safe, scoped file and command access across **one or more project directories** — with built-in **Cloudflare Tunnel** lifecycle management, automatic per-device token generation, and **MCPize** cloud deployment support.
 
-Claude can read and edit your code, run `git`, `node`, `npm` and `python`, and push to GitHub. It can only reach **one folder that you choose**, and every request must carry your secret token.
+---
 
-You set it up **once**. After that, connecting a new project takes a single command.
+## Two Ways to Run It
 
-## Two ways to run it
-
-| | Way 1: Local (your PC) | Way 2: Cloud (MCPize) |
+| | Way 1: Self-Hosted (Your Device) | Way 2: Cloud (MCPize) |
 |---|---|---|
-| Agent works in | A folder on your computer | A temporary cloud workspace |
-| Guide | This README, then [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) | **[docs/MCPIZE.md](docs/MCPIZE.md)** |
-| Needs your PC on | Yes | No |
-| Needs a domain or tunnel | Yes | No |
-
-The rest of this README describes **Way 1**. For the cloud route, jump straight to [docs/MCPIZE.md](docs/MCPIZE.md).
+| Runs on | Windows, Linux, Debian/Ubuntu, Kali / NetHunter, Alpine, Termux (Android), macOS | Containerized cloud workspace |
+| Guide | This README + [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) | **[docs/MCPIZE.md](docs/MCPIZE.md)** |
+| Access | Multiple local project folders via `PROJECT_DIRS` | Isolated per-user cloud workspace |
+| Domain / Tunnel | Bring your own Cloudflare domain & tunnel token | Managed by MCPize |
 
 ---
 
-## How it works
+## Key Features
 
-```
-Claude (browser)
-   |
-   v
-Cloudflare  (HTTPS, login, secret token)
-   |
-   v
-Cloudflare Tunnel  ---- outbound only, no open ports on your PC
-   |
-   v
-This server  (127.0.0.1:8484, only your PC can reach it directly)
-   |
-   v
-Your project folder  (the only place the agent can read or write)
-```
-
-## What you need
-
-| Requirement | Why |
-|---|---|
-| Windows PC (macOS/Linux also work) | Runs the server |
-| [Node.js](https://nodejs.org) 18 or newer (LTS) | Runs the server |
-| [Git](https://git-scm.com) | Lets the agent commit and push |
-| A free [Cloudflare](https://dash.cloudflare.com) account with a domain | Gives the server a safe public address |
-| A Claude account that can add custom connectors | Talks to the server |
+- **Cross-platform auto-detection:** Supports **Windows**, **Debian/Ubuntu/Mint**, **Kali Linux**, **Kali NetHunter** (root & non-root), **Alpine Linux**, **Termux (Android, root & non-root)**, **Stryker / unknown terminals**, and **macOS**.
+- **Bring your own domain & tunnel:** Configure your own `TUNNEL_DOMAIN`, `TUNNEL_TOKEN`, `PROJECT_DIRS`, and secrets in `.env` (or interactively during setup).
+- **Toggle tunnel easily:** Set `TUNNEL_RUN=yes` to start localhost + Cloudflare Tunnel together with `npm start`, or `TUNNEL_RUN=no` for localhost only. Pressing `Ctrl+C` cleanly stops both.
+- **Smart `cloudflared` setup & updater:**
+  - Automatically detects `cloudflared` across `PATH`, standard OS directories, Termux `$PREFIX/bin`, and `./bin/`.
+  - If missing, lets you choose between **automatic installation** or **entering a custom path**.
+  - If installed, checks the **latest GitHub release** (via redirect, avoiding API rate limits) and asks **yes / no** to update if outdated.
+- **Automatic per-device `MCP_TOKEN`:** Generates a unique 64-character hex bearer token on every new device, prints it **once** in the terminal for connecting your AI agent, and backs it up to `MCP_TOKEN_BACKUP.txt` (git-ignored).
+- **Multi-project directory access:** Expose multiple folders simultaneously using `PROJECT_DIRS` with optional aliases and target any project with the `project` tool parameter.
 
 ---
 
-## One-time setup
+## Quick Setup (Single Command)
 
-### 1. Get the server
-
-Put the server in a tools folder that is **outside** any project (the setup script will refuse otherwise, see [Security](docs/SECURITY.md)):
+### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/YOUR_USERNAME/claude-bridge-mcp.git C:\Tools\claude-bridge-mcp
-cd C:\Tools\claude-bridge-mcp
+git clone https://github.com/mashunterbd/claude-bridge-mcp.git "$env:USERPROFILE\claude-bridge-mcp"; powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\claude-bridge-mcp\setup.ps1" -TargetDir "$env:USERPROFILE\claude-bridge-mcp"
 ```
 
-### 2. Run the setup wizard
+### Linux / Debian / Kali / Kali NetHunter / Alpine / Termux / Stryker / macOS
 
-```powershell
-npm run setup
+```sh
+git clone https://github.com/mashunterbd/claude-bridge-mcp.git "$HOME/claude-bridge-mcp" && sh "$HOME/claude-bridge-mcp/setup.sh" --target "$HOME/claude-bridge-mcp"
 ```
 
-It checks Node and Git, installs dependencies, creates a private `.env` file with a **random secret token**, and asks which project folder the agent may use. You can also pass the folder directly:
+> `setup.sh` uses pure POSIX `sh` (no Bash-only syntax), so it works on Alpine `ash`, Termux, Kali NetHunter, Debian/Ubuntu, Stryker, and unknown terminals (root & non-root). When `git` or `node` is missing, it attempts to install them using the detected package manager (`pkg`, `apk`, `apt-get`, `apt`, `dnf`, `pacman`, or `brew`).
 
-```powershell
-npm run setup -- "C:\Projects\my-app"
-```
+### What the Interactive Setup Does
 
-### 3. Start the server and check it
-
-```powershell
-npm start
-```
-
-Leave that window open. In a **second** terminal:
-
-```powershell
-npm run verify
-```
-
-You should see `PASS` on every line.
-
-### 4. Publish it with Cloudflare
-
-Follow **[docs/CLOUDFLARE.md](docs/CLOUDFLARE.md)**. It covers creating the tunnel, the public address, and the access protection. When it is done, test your address:
-
-```powershell
-npm run check-url -- https://origin.yourdomain.com/mcp
-```
-
-### 5. Add it to Claude
-
-In Claude go to **Settings, Connectors, Add custom connector** and paste your MCP address. Full details are in [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md#step-5-add-the-connector-to-claude).
-
-### 6. Try it
-
-Open a new chat, switch the connector on, and say:
-
-> Run the `environment_info` tool, then run `git status`.
-
-If Claude answers and your server terminal prints `tools/call` lines, everything works.
+1. Detects your OS, architecture, terminal environment, privilege mode (root/non-root), and package manager.
+2. Creates `.env` from `.env.example` and prompts for your **own** `PROJECT_DIRS`, `TUNNEL_RUN`, `TUNNEL_DOMAIN`, and `TUNNEL_TOKEN`.
+3. Auto-generates a unique `MCP_TOKEN` for this device, prints it once in the terminal, and saves it to `MCP_TOKEN_BACKUP.txt`.
+4. Checks for `cloudflared` (auto-install or custom path if missing; checks latest release and prompts `yes`/`no` to update if outdated).
+5. Installs dependencies (`npm ci` / `npm install`) and optionally launches `npm start`.
 
 ---
 
-## Connect any other project (the 10-second part)
+## Configuration (`.env`)
 
-The tunnel, token and Claude connector never change. You only change the folder:
+Copy [`.env.example`](.env.example) to `.env` (or let `npm run setup` do it):
 
-```powershell
-cd C:\Tools\claude-bridge-mcp
-npm run use -- "C:\Projects\another-app"
-```
-
-Then restart the server (`Ctrl+C`, then `npm start`). Start a new Claude chat and the agent now works inside `another-app`.
-
-To see which folder is active right now:
-
-```powershell
-npm run use
-```
+| Variable | Description | Example |
+|---|---|---|
+| `MCP_TOKEN` | Bearer secret (`>= 32` chars). Auto-generated per device and backed up to `MCP_TOKEN_BACKUP.txt`. | *(auto-generated)* |
+| `PORT` | Local port bound on `127.0.0.1`. | `8484` |
+| `PROJECT_DIRS` | Semicolon-separated list of project folders (optional `alias=path`). First entry is default. | `main=C:\Projects\Main;api=C:\Projects\Api` |
+| `PROJECT_DIR` | Legacy single-folder fallback (used if `PROJECT_DIRS` is empty). | `/path/to/project` |
+| `TUNNEL_RUN` | `yes` = start localhost + Cloudflare Tunnel together; `no` = localhost only. | `no` |
+| `TUNNEL_DOMAIN` | Your public HTTPS MCP endpoint configured in Cloudflare Tunnel. | `https://origin.example.com/mcp` |
+| `TUNNEL_TOKEN` | Your Cloudflare Tunnel token from Zero Trust. | *(your token)* |
+| `TUNNEL_CONFIG_DIR` | Folder for optional local Cloudflare files (`cert.pem`, `<tunnel-id>.json`, `config.yml`). | `./config/cloudflare` |
+| `TUNNEL_MODE` | `token` (default; dashboard ingress) or `config` (local `config.yml` template in `config/cloudflare/`). | `token` |
+| `CLOUDFLARED_PATH` | Optional explicit path to `cloudflared` (auto-detected if blank). | `./bin/cloudflared` |
+| `ALLOWED_COMMANDS` | Comma-separated allow-list of bare executable names permitted in `run_command`. | `git,node,npm,npx,python,python3,pip,pip3` |
+| `ALLOW_ENV_FILES` | Set to `1` to allow reading/writing `.env*` files inside project directories (not recommended). | `0` |
 
 ---
 
-## Starting an agent session
+## Multi-Device Setup on One Root Domain
 
-Paste something like this at the start of a new chat:
+If you want to connect **multiple devices** (for example, a Windows PC, an Android phone running Termux, and a Kali NetHunter device) under the **same root domain** (`example.com`), create a **separate Cloudflare Tunnel** and **unique subdomain** for each device:
 
-> You are connected to my project through the Claude Bridge connector. Start by running `environment_info` and `git status`, then read `HANDOFF.md` if it exists. Work in small steps, tell me what you plan to change before you change it, and commit with clear messages.
+| Device | `TUNNEL_DOMAIN` | `MCP_TOKEN` |
+|---|---|---|
+| Windows PC | `https://pc.example.com/mcp` | Auto-generated on PC |
+| Termux / Phone | `https://phone.example.com/mcp` | Auto-generated on Phone |
+| Kali NetHunter | `https://kali.example.com/mcp` | Auto-generated on Kali |
 
-For long projects, or when you switch between accounts or agents, keep a `HANDOFF.md` file in the project root. A ready-made template is in [templates/HANDOFF.md](templates/HANDOFF.md). Ask the agent to update it at the end of each session so the next agent can continue seamlessly.
+> **Why not share one tunnel token & hostname across multiple active devices?** Cloudflare Tunnel treats identical tunnel tokens on the same hostname as load-balanced replicas, routing requests to a random device. Separate subdomains guarantee deterministic routing to the exact device you choose.
 
 ---
 
 ## Commands
 
-| Command | What it does |
+| Command | Description |
 |---|---|
-| `npm run setup` | One-time wizard: installs, creates `.env`, picks your project |
-| `npm start` | Starts the server |
-| `npm run use -- "<folder>"` | Switches the project folder |
-| `npm run verify` | Tests the local server end to end |
-| `npm run check-url -- <url>` | Tests your public Cloudflare address |
-| `npm test` | Runs the built-in self tests |
+| `npm run setup` | Interactive cross-platform setup, `cloudflared` check/update, and token generator |
+| `npm run setup -- --check-only` | Inspect detected OS/environment and `cloudflared` version status |
+| `npm run setup -- --new-token` | Generate a new `MCP_TOKEN` and update `MCP_TOKEN_BACKUP.txt` |
+| `npm start` | Start local MCP server (`127.0.0.1:PORT`) + Cloudflare Tunnel if `TUNNEL_RUN=yes` (`Ctrl+C` stops both) |
+| `npm run use -- "<folder>"` | Quick-switch project directory (legacy helper) |
+| `npm run verify` | Verify the running local server |
+| `npm run check-url -- <url>` | Verify your public HTTPS MCP endpoint |
+| `npm test` | Run the automated self-test suite |
 
-## Tools the agent gets
+---
 
-| Tool | What it does |
+## Available MCP Tools
+
+| Tool | Description |
 |---|---|
-| `environment_info` | Shows OS, Node version and allowed commands |
-| `list_files` | Shows the folder tree |
-| `read_file` | Reads a text file |
-| `write_file` | Creates or overwrites a file |
-| `edit_file` | Exact find-and-replace in a file |
-| `delete_file` | Deletes one file |
-| `run_command` | Runs an allowed program (`git`, `node`, `npm`, `npx`, `python`, `pip`) |
-| `job_output` / `job_stop` | Follows or stops a long-running command |
+| `environment_info` | Shows configured project folders, OS, Node version, tunnel status/domain, and allowed commands |
+| `list_projects` | Lists all configured project directories and indicates the default root |
+| `list_files` | Lists files and folders (`project` optional; skips `node_modules`, `.git`, etc.) |
+| `read_file` | Reads a UTF-8 text file with optional `start_line`/`end_line` (`project` optional) |
+| `write_file` | Creates or overwrites a text file (`project` optional) |
+| `edit_file` | Performs exact-match string replacement (`project` optional) |
+| `delete_file` | Deletes a single regular file (`project` optional) |
+| `run_command` | Runs an allow-listed program without a shell, with background job support (`project` optional) |
+| `job_output` / `job_stop` | Poll or stop a running background job |
 
-## Keeping it running
+---
 
-- **Tunnel:** installing `cloudflared` as a Windows service makes it start with your PC (covered in the Cloudflare guide).
-- **Server:** double-click `start-server.cmd`, or have Windows start it at login:
+## Security Model
 
-  ```powershell
-  schtasks /Create /TN "ClaudeBridgeMCP" /SC ONLOGON /TR "\"C:\Tools\claude-bridge-mcp\start-server.cmd\"" /RL LIMITED
-  ```
+Read **[docs/SECURITY.md](docs/SECURITY.md)** before connecting sensitive workspaces.
 
-  Output is written to `server.log`. To remove it: `schtasks /Delete /TN "ClaudeBridgeMCP" /F`.
+- Strict per-project `realpath` isolation blocks `..` traversal, out-of-root absolute paths, and symlink/junction escapes.
+- `.git/` writes are always blocked; `.env*` access is blocked unless `ALLOW_ENV_FILES=1`.
+- Commands run without a shell (`shell: false`) from an explicit allow-list; dangerous `git` flags (`-c`, `-C`, `config` writes, force-push) are rejected.
+- Neither `MCP_TOKEN` nor `TUNNEL_TOKEN` is inherited by child processes spawned by `run_command`.
+- `.env`, `MCP_TOKEN_BACKUP.txt`, `.device-initialized`, `bin/`, and `config/cloudflare/*.{json,pem}` + `config.yml` are all git-ignored.
 
-## Safety first
+## Documentation
 
-This tool lets an AI run commands on your computer. Please read **[docs/SECURITY.md](docs/SECURITY.md)** before you connect anything important. The short version:
-
-- Never put passwords, API keys or personal files inside the project folder.
-- Never paste your `MCP_TOKEN` or Cloudflare tunnel token into a chat or commit it to Git.
-- Keep the server folder outside the project folder.
-- Stop the server when you are not using it.
-
-## Something not working?
-
-See **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)**.
+- [Cloudflare Tunnel Setup](docs/CLOUDFLARE.md)
+- [Cloud Deployment (MCPize)](docs/MCPIZE.md)
+- [Security Guide](docs/SECURITY.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Session Handoff Template](templates/HANDOFF.md)
 
 ## License
 

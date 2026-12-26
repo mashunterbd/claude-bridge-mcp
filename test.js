@@ -1,6 +1,6 @@
-// Self-contained tests: starts the server on a random port with a throwaway project folder.
+// Self-contained tests: starts the server on a random port with throwaway project folders.
 // Run: npm test
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +13,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const token = crypto.randomBytes(32).toString("hex");
 const port = 20000 + Math.floor(Math.random() * 20000);
 const project = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-test-"));
+const projectTwo = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-test-two-"));
 const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-outside-"));
 fs.writeFileSync(path.join(outside, "secret.txt"), "top secret");
 
@@ -29,7 +30,17 @@ const check = (name, cond, extra = "") => {
 };
 
 const server = spawn(process.execPath, [path.join(here, "server.js")], {
-  env: { ...process.env, MCP_TOKEN: token, PROJECT_DIR: project, PORT: String(port) },
+  env: {
+    ...process.env,
+    MCP_TOKEN: token,
+    PROJECT_DIRS: `primary=${project};secondary=${projectTwo}`,
+    PORT: String(port),
+    ALLOW_ENV_FILES: "0",
+    ALLOWED_COMMANDS: "git,node,npm,npx,python,python3,pip,pip3",
+    TUNNEL_RUN: "no",
+    TUNNEL_TOKEN: "dummy-tunnel-secret-must-not-leak",
+    TUNNEL_DOMAIN: "https://origin.example.com/mcp",
+  },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let serverLog = "";
@@ -40,8 +51,13 @@ const base = `http://127.0.0.1:${port}/mcp`;
 await new Promise((resolve, reject) => {
   const t0 = Date.now();
   const iv = setInterval(() => {
-    if (serverLog.includes("listening")) { clearInterval(iv); resolve(); }
-    else if (Date.now() - t0 > 8000) { clearInterval(iv); reject(new Error("server did not start:\n" + serverLog)); }
+    if (serverLog.includes("listening")) {
+      clearInterval(iv);
+      resolve();
+    } else if (Date.now() - t0 > 8000) {
+      clearInterval(iv);
+      reject(new Error("server did not start:\n" + serverLog));
+    }
   }, 100);
 });
 
@@ -55,16 +71,49 @@ try {
   check("wrong token -> 401", r.status === 401);
 
   const client = new Client({ name: "test", version: "1.0.0" });
-  await client.connect(new StreamableHTTPClientTransport(new URL(base), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(base), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    })
+  );
+
+  console.log("health");
+  const health = await fetch(`http://127.0.0.1:${port}/health`);
+  check("/health -> 200 ok", health.status === 200);
 
   console.log("tools");
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  for (const n of ["environment_info", "list_files", "read_file", "write_file", "edit_file", "delete_file", "run_command", "job_output", "job_stop"]) {
+  for (const n of [
+    "environment_info",
+    "list_projects",
+    "list_files",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "delete_file",
+    "run_command",
+    "job_output",
+    "job_stop",
+  ]) {
     check(`tool ${n} exposed`, tools.includes(n));
   }
-  const call = async (name, args) => client.callTool({ name, arguments: args });
+  const call = async (name, args = {}) => client.callTool({ name, arguments: args });
 
-  console.log("files");
+  console.log("multi-project");
+  r = await call("list_projects");
+  check("list_projects returns both projects", !r.isError && textOf(r).includes("primary") && textOf(r).includes("secondary"));
+  r = await call("environment_info");
+  check("environment_info shows projects and tunnel domain", textOf(r).includes("projects (2)") && textOf(r).includes("origin.example.com"));
+  r = await call("write_file", { project: "secondary", path: "notes/hello.txt", content: "from-secondary" });
+  check("write_file targets secondary project", !r.isError && fs.existsSync(path.join(projectTwo, "notes/hello.txt")) && !fs.existsSync(path.join(project, "notes/hello.txt")));
+  r = await call("read_file", { project: "secondary", path: "notes/hello.txt" });
+  check("read_file reads from secondary project", !r.isError && textOf(r) === "from-secondary");
+  r = await call("read_file", { project: "unknown-proj", path: "notes/hello.txt" });
+  check("unknown project rejected", r.isError === true);
+  r = await call("delete_file", { project: "secondary", path: "notes/hello.txt" });
+  check("delete_file removes file in secondary project", !r.isError && !fs.existsSync(path.join(projectTwo, "notes/hello.txt")));
+
+  console.log("files (default project)");
   r = await call("write_file", { path: "src/app.js", content: "console.log('hi');\nconst a = 1;\n" });
   check("write_file creates nested file", !r.isError && fs.existsSync(path.join(project, "src/app.js")));
   r = await call("read_file", { path: "src/app.js" });
@@ -85,7 +134,6 @@ try {
   check("absolute path outside blocked", r.isError === true);
   let linkCreated = true;
   try {
-    // "junction" needs no admin rights on Windows; on other systems the type argument is ignored.
     fs.symlinkSync(outside, path.join(project, "link"), "junction");
   } catch (e) {
     linkCreated = false;
@@ -107,10 +155,12 @@ try {
   check("non-allowlisted command blocked", r.isError === true);
   r = await call("run_command", { command: "/bin/sh", args: ["-c", "id"] });
   check("path-style command blocked", r.isError === true);
-  r = await call("run_command", { command: "node", args: ["-e", "console.log(String(process.env.MCP_TOKEN))"] });
-  check("child does not inherit MCP_TOKEN", textOf(r).includes("undefined") && !textOf(r).includes(token));
+  r = await call("run_command", { command: "node", args: ["-e", "console.log(String(process.env.MCP_TOKEN), String(process.env.TUNNEL_TOKEN))"] });
+  check("child does not inherit MCP_TOKEN or TUNNEL_TOKEN", textOf(r).includes("undefined undefined") && !textOf(r).includes(token));
   r = await call("run_command", { command: "node", args: ["-e", "console.log(process.cwd())"], cwd: "src" });
   check("cwd respected", textOf(r).includes(path.join(fs.realpathSync(project), "src")));
+  r = await call("run_command", { command: "node", args: ["-e", "console.log(process.cwd())"], project: "secondary" });
+  check("project cwd respected for secondary root", textOf(r).includes(fs.realpathSync(projectTwo)));
   r = await call("run_command", { command: "node", args: ["-v"], cwd: "../" });
   check("cwd traversal blocked", r.isError === true);
 
@@ -160,6 +210,7 @@ try {
 } finally {
   server.kill();
   fs.rmSync(project, { recursive: true, force: true });
+  fs.rmSync(projectTwo, { recursive: true, force: true });
   fs.rmSync(outside, { recursive: true, force: true });
 }
 

@@ -1,11 +1,12 @@
 {
   "name": "claude-bridge-mcp",
-  "version": "1.1.0",
-  "description": "Self-hosted MCP server that gives Claude (or any MCP agent) scoped file + allow-listed command access to one project folder on your PC",
+  "version": "1.2.0",
+  "description": "Cross-platform self-hosted MCP server giving AI agents scoped multi-project file and command access with integrated Cloudflare Tunnel management and MCPize cloud support",
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "setup": "node scripts/setup.js",
+    "setup": "node setup.mjs",
+    "setup:legacy": "node scripts/setup.js",
     "use": "node scripts/use-project.js",
     "start": "node server.js",
     "verify": "node verify.js",

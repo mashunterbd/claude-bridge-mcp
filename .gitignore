@@ -8,3 +8,9 @@ server.log
 *.log
 .DS_Store
 Thumbs.db
+bin/
+.device-initialized
+MCP_TOKEN_BACKUP.txt
+config/cloudflare/*.json
+config/cloudflare/*.pem
+config/cloudflare/config.yml

@@ -1,8 +1,10 @@
 // claude-bridge-mcp
-// A small MCP server (Streamable HTTP) that gives Claude scoped access to ONE project folder:
-//   - read / write / edit / delete files inside the folder
+// A cross-platform, self-hosted MCP server (Streamable HTTP) giving AI agents scoped access
+// to one or more project folders:
+//   - read / write / edit / delete files inside configured project roots
 //   - run allow-listed commands (git, node, npm, ...) with background-job support
-// It listens on 127.0.0.1 only and requires "Authorization: Bearer <MCP_TOKEN>" on every request.
+//   - optionally auto-starts and stops a Cloudflare Tunnel controlled via .env (TUNNEL_RUN=yes|no)
+// Local mode: listens on 127.0.0.1 only and requires "Authorization: Bearer <MCP_TOKEN>".
 // Cloud mode (CLOUD_MODE=1): every user brings their OWN token and gets a private workspace folder.
 
 import express from "express";
@@ -16,6 +18,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { startTunnel } from "./tunnel.js";
 
 // ---------------------------------------------------------------- config
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -51,25 +54,109 @@ const CLOUD = process.env.CLOUD_MODE === "1";
 // Local mode: one shared secret (MCP_TOKEN). Cloud mode: per-user tokens, so no publisher secret is needed.
 const TOKEN = process.env.MCP_TOKEN || "";
 if (!CLOUD && TOKEN.length < 32) fatal("MCP_TOKEN must be set and at least 32 characters long.");
-if (!process.env.PROJECT_DIR) fatal("PROJECT_DIR must be set (the only folder Claude may touch).");
 
-if (process.env.CLOUD_MODE === "1" && process.env.PROJECT_DIR) fssync.mkdirSync(process.env.PROJECT_DIR, { recursive: true }); // cloud workspace is created on first start
-let BASE_ROOT;
-try {
-  BASE_ROOT = fssync.realpathSync(path.resolve(process.env.PROJECT_DIR));
-  if (!fssync.statSync(BASE_ROOT).isDirectory()) throw new Error("not a directory");
-} catch (e) {
-  fatal(`PROJECT_DIR is not a usable folder: ${e.message}`);
+function stripQuotes(s) {
+  const t = s.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
 }
 
-// Per-request context: which workspace folder and job table the current request may use.
+function splitEntry(entry) {
+  const trimmed = stripQuotes(entry);
+  const aliasMatch = /^([a-zA-Z0-9._-]+)=(.+)$/.exec(trimmed);
+  if (aliasMatch) {
+    return { alias: aliasMatch[1], rawPath: stripQuotes(aliasMatch[2]) };
+  }
+  return { alias: null, rawPath: trimmed };
+}
+
+function splitProjectEntries(raw) {
+  const primary = raw
+    .split(/[;\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const entries = [];
+  for (const seg of primary) {
+    const { rawPath } = splitEntry(seg);
+    if (seg.includes(",") && !fssync.existsSync(rawPath)) {
+      for (const part of seg.split(",")) {
+        const cleaned = part.trim();
+        if (cleaned) entries.push(cleaned);
+      }
+    } else {
+      entries.push(seg);
+    }
+  }
+  return entries;
+}
+
+function loadProjectRoots() {
+  if (CLOUD) {
+    const cloudDir = (process.env.PROJECT_DIR || "").trim() || "/data/workspaces";
+    fssync.mkdirSync(cloudDir, { recursive: true });
+    const real = fssync.realpathSync(path.resolve(cloudDir));
+    return [{ name: "workspace", real }];
+  }
+
+  const rawList = (process.env.PROJECT_DIRS || "").trim() || (process.env.PROJECT_DIR || "").trim();
+  if (!rawList) {
+    fatal("PROJECT_DIRS (or PROJECT_DIR) must be set to at least one accessible project folder.");
+  }
+
+  const entries = splitProjectEntries(rawList);
+  if (!entries.length) {
+    fatal("PROJECT_DIRS (or PROJECT_DIR) does not contain any valid folder entries.");
+  }
+
+  const roots = [];
+  const seenReal = new Set();
+  const seenNames = new Map();
+
+  for (const entry of entries) {
+    const { alias, rawPath } = splitEntry(entry);
+    if (!rawPath) continue;
+
+    let real;
+    try {
+      real = fssync.realpathSync(path.resolve(rawPath));
+      if (!fssync.statSync(real).isDirectory()) throw new Error("not a directory");
+    } catch (e) {
+      fatal(`Project directory "${rawPath}" is not usable: ${e.message}`);
+    }
+
+    const dedupeKey = process.platform === "win32" ? real.toLowerCase() : real;
+    if (seenReal.has(dedupeKey)) continue;
+    seenReal.add(dedupeKey);
+
+    const baseName = alias || path.basename(real) || "root";
+    const nameKey = baseName.toLowerCase();
+    const count = (seenNames.get(nameKey) || 0) + 1;
+    seenNames.set(nameKey, count);
+    const name = count === 1 ? baseName : `${baseName}-${count}`;
+
+    roots.push({ name, real });
+  }
+
+  if (!roots.length) {
+    fatal("No valid project directories were loaded.");
+  }
+  return roots;
+}
+
+const ROOTS = loadProjectRoots();
+const DEFAULT_ROOT = ROOTS[0];
+const BASE_ROOT = DEFAULT_ROOT.real;
+
+// Per-request context: in cloud mode each user gets an isolated workspace and job table.
 const als = new AsyncLocalStorage();
 const sharedJobs = new Map();
 const ctx = () => als.getStore() || { root: BASE_ROOT, jobs: sharedJobs };
-const root = () => ctx().root;
 
 const PORT = Number(process.env.PORT || 8484);
-const HOST = process.env.CLOUD_MODE === "1" ? "0.0.0.0" : "127.0.0.1"; // local: loopback only (the tunnel reaches it); CLOUD_MODE=1: container must listen on all interfaces
+const HOST = CLOUD ? "0.0.0.0" : "127.0.0.1"; // local: loopback only; CLOUD_MODE=1: container listens on all interfaces
 const ALLOW_ENV_FILES = process.env.ALLOW_ENV_FILES === "1";
 
 const DEFAULT_ALLOWED = ["git", "node", "npm", "npx", "python", "python3", "pip", "pip3"];
@@ -84,7 +171,7 @@ const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = 2 * 1024 * 1024;
 const MAX_JOB_OUTPUT = 200_000; // characters kept per job
 const MAX_RESPONSE_CHARS = 20_000; // characters returned per tool call
-const MAX_WAIT_SECONDS = 25; // claude.ai gives up on long tool calls, so we never block longer
+const MAX_WAIT_SECONDS = 25; // remote clients time out on long calls, so we never block longer
 const SKIP_DIRS = new Set(["node_modules", ".git", "__pycache__", ".venv", "venv", ".next", "dist", "build"]);
 
 // ---------------------------------------------------------------- path safety
@@ -92,12 +179,36 @@ function isOutside(rel) {
   return rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel);
 }
 
-function resolveInside(rel = ".") {
-  const ROOT = root();
+function resolveProjectRoot(projectRef) {
+  if (CLOUD) {
+    return { name: "workspace", real: ctx().root };
+  }
+  if (!projectRef || !String(projectRef).trim()) return DEFAULT_ROOT;
+  const ref = String(projectRef).trim();
+  const refLower = ref.toLowerCase();
+
+  const byName = ROOTS.find((r) => r.name.toLowerCase() === refLower);
+  if (byName) return byName;
+
+  const resolvedRef = path.resolve(ref);
+  const byPath = ROOTS.find((r) =>
+    process.platform === "win32"
+      ? r.real.toLowerCase() === resolvedRef.toLowerCase()
+      : r.real === resolvedRef
+  );
+  if (byPath) return byPath;
+
+  const available = ROOTS.map((r) => r.name).join(", ");
+  throw new Error(`Unknown project "${ref}". Available projects: ${available}`);
+}
+
+function resolveInside(rootObj, rel = ".") {
   if (typeof rel !== "string" || rel.includes("\0")) throw new Error("Invalid path");
-  const abs = path.resolve(ROOT, rel);
-  if (isOutside(path.relative(ROOT, abs))) throw new Error("Path escapes the project folder");
-  // Follow symlinks on the nearest existing ancestor so a link cannot lead outside.
+  const abs = path.resolve(rootObj.real, rel);
+  if (isOutside(path.relative(rootObj.real, abs))) {
+    throw new Error(`Path escapes project folder "${rootObj.name}"`);
+  }
+  // Follow symlinks/junctions on the nearest existing ancestor so links cannot escape the root.
   let probe = abs;
   while (!fssync.existsSync(probe)) {
     const parent = path.dirname(probe);
@@ -105,13 +216,14 @@ function resolveInside(rel = ".") {
     probe = parent;
   }
   const real = fssync.realpathSync(probe);
-  if (isOutside(path.relative(ROOT, real))) throw new Error("Path escapes the project folder (symlink)");
+  if (isOutside(path.relative(rootObj.real, real))) {
+    throw new Error(`Path escapes project folder "${rootObj.name}" (symlink)`);
+  }
   return abs;
 }
 
-function relFromRoot(abs) {
-  const ROOT = root();
-  return path.relative(ROOT, abs) || ".";
+function relFromRoot(rootObj, abs) {
+  return path.relative(rootObj.real, abs) || ".";
 }
 
 function assertReadable(abs) {
@@ -120,16 +232,30 @@ function assertReadable(abs) {
   }
 }
 
-function assertWritable(abs) {
-  const ROOT = root();
+function assertWritable(rootObj, abs) {
   assertReadable(abs);
-  const parts = path.relative(ROOT, abs).split(path.sep);
+  const parts = path.relative(rootObj.real, abs).split(path.sep);
   if (parts.includes(".git")) throw new Error("Writing inside .git is not allowed.");
 }
 
 // ---------------------------------------------------------------- command policy
-const GIT_BLOCKED_SUBCOMMANDS = new Set(["difftool", "mergetool", "filter-branch", "daemon", "instaweb", "credential"]);
-const GIT_BLOCKED_FLAGS = ["--exec", "--exec-path", "--upload-pack", "--receive-pack", "--config-env", "--git-dir", "--work-tree"];
+const GIT_BLOCKED_SUBCOMMANDS = new Set([
+  "difftool",
+  "mergetool",
+  "filter-branch",
+  "daemon",
+  "instaweb",
+  "credential",
+]);
+const GIT_BLOCKED_FLAGS = [
+  "--exec",
+  "--exec-path",
+  "--upload-pack",
+  "--receive-pack",
+  "--config-env",
+  "--git-dir",
+  "--work-tree",
+];
 const GIT_FORCE_FLAGS = new Set(["-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete"]);
 
 function validateCommand(command, args) {
@@ -146,7 +272,9 @@ function validateCommand(command, args) {
   if (name === "git") {
     const sub = args.findIndex((a) => !a.startsWith("-"));
     const globalOpts = sub === -1 ? args : args.slice(0, sub);
-    if (globalOpts.length) throw new Error("git global options (e.g. -c, -C) are not allowed; put options after the subcommand.");
+    if (globalOpts.length) {
+      throw new Error("git global options (e.g. -c, -C) are not allowed; put options after the subcommand.");
+    }
     if (sub === -1) return name;
     const subcmd = args[sub];
     const rest = args.slice(sub + 1);
@@ -155,7 +283,10 @@ function validateCommand(command, args) {
       const readOnly = rest.some((a) => ["--get", "--get-all", "--list", "-l"].includes(a));
       if (!readOnly) throw new Error("git config is read-only here (--get / --list).");
     }
-    if (rest.some((a) => GIT_BLOCKED_FLAGS.some((f) => a === f || a.startsWith(f + "="))) || rest.some((a) => a.includes("ext::"))) {
+    if (
+      rest.some((a) => GIT_BLOCKED_FLAGS.some((f) => a === f || a.startsWith(f + "="))) ||
+      rest.some((a) => a.includes("ext::"))
+    ) {
       throw new Error("That git option is not allowed.");
     }
     if (subcmd === "push" && rest.some((a) => GIT_FORCE_FLAGS.has(a) || a.startsWith("+"))) {
@@ -192,8 +323,6 @@ function killTree(job) {
     try { child.kill("SIGKILL"); } catch { /* already gone */ }
   };
   if (process.platform === "win32") {
-    // Use the absolute path (PATH may not contain System32) and ALWAYS handle errors:
-    // an unhandled 'error' event on this child would crash the whole server.
     const root = process.env.SystemRoot || process.env.windir || "C:\\Windows";
     const taskkill = path.join(root, "System32", "taskkill.exe");
     try {
@@ -214,18 +343,20 @@ function killTree(job) {
   }
 }
 
-function startJob({ command, args, cwd, timeoutSeconds }) {
+function startJob({ rootObj, command, args, cwd, timeoutSeconds }) {
   const jobs = ctx().jobs;
   const name = validateCommand(command, args);
   const { file, prefix } = resolveExecutable(name, command);
   const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  delete env.MCP_TOKEN; // never hand the connector secret to child processes
-  if (CLOUD) env.HOME = root(); // each user's tools get a private home (git / npm config)
+  delete env.MCP_TOKEN; // never hand connector or tunnel secrets to child processes
+  delete env.TUNNEL_TOKEN;
+  if (CLOUD) env.HOME = rootObj.real; // each user's tools get a private home
 
   const job = {
     id: crypto.randomBytes(4).toString("hex"),
+    project: rootObj.name,
     cmd: [command, ...args].join(" "),
-    cwd: relFromRoot(cwd),
+    cwd: relFromRoot(rootObj, cwd),
     started: Date.now(),
     output: "",
     done: false,
@@ -269,7 +400,6 @@ function startJob({ command, args, cwd, timeoutSeconds }) {
   }, timeoutSeconds * 1000);
 
   jobs.set(job.id, job);
-  // Keep memory bounded: drop the oldest finished jobs.
   if (jobs.size > MAX_JOBS) {
     for (const [id, j] of jobs) {
       if (j.done) jobs.delete(id);
@@ -303,7 +433,8 @@ function describeJob(job, tailChars = MAX_RESPONSE_CHARS) {
     out = out.slice(-tailChars);
     note = `(showing last ${tailChars} characters)\n`;
   }
-  return `$ ${job.cmd}\n[cwd: ${job.cwd}]\nstatus: ${status}\n--- output ---\n${note}${out || "(no output yet)"}`;
+  const loc = CLOUD ? `[cwd: ${job.cwd}]` : `[project: ${job.project}] [cwd: ${job.cwd}]`;
+  return `$ ${job.cmd}\n${loc}\nstatus: ${status}\n--- output ---\n${note}${out || "(no output yet)"}`;
 }
 
 // ---------------------------------------------------------------- tools
@@ -315,6 +446,15 @@ const wrap = (fn) => async (args) => {
     return text(`Error: ${e.message}`, true);
   }
 };
+
+const projectParam = z
+  .string()
+  .optional()
+  .describe(
+    CLOUD
+      ? "Optional workspace identifier (ignored in cloud mode; each user has a private workspace)."
+      : `Optional project name/alias (configured: ${ROOTS.map((r) => r.name).join(", ")}). Default: "${DEFAULT_ROOT.name}".`
+  );
 
 async function walk(dir, depth, maxDepth, out, indent) {
   if (out.length >= 500) return;
@@ -341,37 +481,61 @@ async function walk(dir, depth, maxDepth, out, indent) {
   }
 }
 
+let tunnelState = { active: false, mode: "disabled", publicUrl: process.env.TUNNEL_DOMAIN || "" };
+
 function buildServer() {
-  const ROOT = root();
-  const server = new McpServer(
-    { name: "claude-bridge-mcp", version: "1.0.0" },
-    {
-      instructions:
-        `You have scoped access to one project folder (${CLOUD ? "your private cloud workspace" : path.basename(ROOT) + ", on the user's own computer"}). ` +
-        `All paths are relative to that folder. Use list_files/read_file/write_file/edit_file to work on code, ` +
-        `and run_command to run allowed programs (git, node, npm, python...). Commands that take longer than a few ` +
-        `seconds keep running as background jobs: poll them with job_output. Never print or request secrets.`,
-    }
-  );
+  const projectListStr = ROOTS.map((r) => r.name).join(", ");
+  const instructions = CLOUD
+    ? "You have scoped access to your private cloud workspace. All paths are relative to that workspace."
+    : `You have scoped access to ${ROOTS.length} project folder(s) on the user's computer: ${projectListStr}. ` +
+      `Use list_projects to view all accessible project roots. Pass the optional "project" parameter to target ` +
+      `a specific project (defaults to "${DEFAULT_ROOT.name}"). All paths are relative to the selected project root. ` +
+      `Use list_files/read_file/write_file/edit_file to work on code, and run_command to run allowed programs. ` +
+      `Commands that take longer than a few seconds keep running as background jobs: poll them with job_output. ` +
+      `Never print or request secrets.`;
+
+  const server = new McpServer({ name: "claude-bridge-mcp", version: "1.2.0" }, { instructions });
 
   server.registerTool(
     "environment_info",
     {
-      description: "Show the project folder name, OS, Node version and which commands are allowed.",
+      description: "Show accessible project folders, OS, Node version, tunnel status, and allowed commands.",
       annotations: { readOnlyHint: true },
       inputSchema: {},
     },
-    wrap(async () =>
-      text(
-        [
-          `project folder: ${CLOUD ? "your private cloud workspace" : path.basename(ROOT)}`,
-          `platform: ${process.platform}`,
-          `node: ${process.version}`,
-          `allowed commands: ${[...ALLOWED].join(", ")}`,
-          `.env access: ${ALLOW_ENV_FILES ? "enabled" : "disabled"}`,
-        ].join("\n")
-      )
-    )
+    wrap(async () => {
+      const lines = CLOUD
+        ? [`project folder: your private cloud workspace`]
+        : [
+            `default project: ${DEFAULT_ROOT.name}`,
+            `projects (${ROOTS.length}): ${ROOTS.map((r, i) => `${r.name}${i === 0 ? " [default]" : ""} -> ${r.real}`).join("; ")}`,
+          ];
+      lines.push(
+        `platform: ${process.platform}`,
+        `node: ${process.version}`,
+        `allowed commands: ${[...ALLOWED].join(", ")}`,
+        `.env access: ${ALLOW_ENV_FILES ? "enabled" : "disabled"}`
+      );
+      if (!CLOUD) {
+        lines.push(
+          `tunnel: ${tunnelState.active ? `enabled (${tunnelState.mode})` : "disabled"}${tunnelState.publicUrl ? ` | domain: ${tunnelState.publicUrl}` : ""}`
+        );
+      }
+      return text(lines.join("\n"));
+    })
+  );
+
+  server.registerTool(
+    "list_projects",
+    {
+      description: "List all project directories configured for this MCP server.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {},
+    },
+    wrap(async () => {
+      if (CLOUD) return text("- workspace (default): your private cloud workspace");
+      return text(ROOTS.map((r, i) => `- ${r.name}${i === 0 ? " (default)" : ""}: ${r.real}`).join("\n"));
+    })
   );
 
   server.registerTool(
@@ -380,16 +544,19 @@ function buildServer() {
       description: "List files and folders under a path (default: project root). node_modules, .git and similar are skipped.",
       annotations: { readOnlyHint: true },
       inputSchema: {
+        project: projectParam,
         path: z.string().optional().describe("Folder relative to the project root. Default '.'"),
         depth: z.number().int().min(1).max(6).optional().describe("How many levels to show. Default 2"),
       },
     },
-    wrap(async ({ path: p = ".", depth = 2 }) => {
-      const abs = resolveInside(p);
+    wrap(async ({ project, path: p = ".", depth = 2 }) => {
+      const rootObj = resolveProjectRoot(project);
+      const abs = resolveInside(rootObj, p);
       if (!(await fs.stat(abs)).isDirectory()) throw new Error("Not a folder");
       const out = [];
       await walk(abs, 1, depth, out, "");
-      return text(`${relFromRoot(abs)}/\n${out.join("\n") || "(empty)"}`);
+      const header = !CLOUD && ROOTS.length > 1 ? `[project: ${rootObj.name}] ${relFromRoot(rootObj, abs)}/` : `${relFromRoot(rootObj, abs)}/`;
+      return text(`${header}\n${out.join("\n") || "(empty)"}`);
     })
   );
 
@@ -399,13 +566,15 @@ function buildServer() {
       description: "Read a UTF-8 text file. Optionally pass start_line/end_line (1-based, inclusive) for large files.",
       annotations: { readOnlyHint: true },
       inputSchema: {
+        project: projectParam,
         path: z.string().describe("File path relative to the project root"),
         start_line: z.number().int().min(1).optional(),
         end_line: z.number().int().min(1).optional(),
       },
     },
-    wrap(async ({ path: p, start_line, end_line }) => {
-      const abs = resolveInside(p);
+    wrap(async ({ project, path: p, start_line, end_line }) => {
+      const rootObj = resolveProjectRoot(project);
+      const abs = resolveInside(rootObj, p);
       assertReadable(abs);
       const st = await fs.stat(abs);
       if (!st.isFile()) throw new Error("Not a file");
@@ -427,20 +596,23 @@ function buildServer() {
   server.registerTool(
     "write_file",
     {
-      description: "Create or overwrite a text file (parent folders are created). Not allowed inside .git or for .env files.",
+      description: "Create or overwrite a text file (parent folders are created). Not allowed inside .git.",
       annotations: { destructiveHint: true },
       inputSchema: {
+        project: projectParam,
         path: z.string().describe("File path relative to the project root"),
         content: z.string().describe("Full file content"),
       },
     },
-    wrap(async ({ path: p, content }) => {
-      const abs = resolveInside(p);
-      assertWritable(abs);
+    wrap(async ({ project, path: p, content }) => {
+      const rootObj = resolveProjectRoot(project);
+      const abs = resolveInside(rootObj, p);
+      assertWritable(rootObj, abs);
       if (Buffer.byteLength(content, "utf8") > MAX_WRITE_BYTES) throw new Error("Content too large");
       await fs.mkdir(path.dirname(abs), { recursive: true });
       await fs.writeFile(abs, content, "utf8");
-      return text(`Wrote ${relFromRoot(abs)} (${Buffer.byteLength(content, "utf8")} bytes)`);
+      const label = CLOUD ? relFromRoot(rootObj, abs) : `[${rootObj.name}] ${relFromRoot(rootObj, abs)}`;
+      return text(`Wrote ${label} (${Buffer.byteLength(content, "utf8")} bytes)`);
     })
   );
 
@@ -450,21 +622,24 @@ function buildServer() {
       description: "Replace text in an existing file. old_str must match exactly once unless replace_all is true.",
       annotations: { destructiveHint: true },
       inputSchema: {
+        project: projectParam,
         path: z.string(),
         old_str: z.string().min(1),
         new_str: z.string(),
         replace_all: z.boolean().optional(),
       },
     },
-    wrap(async ({ path: p, old_str, new_str, replace_all = false }) => {
-      const abs = resolveInside(p);
-      assertWritable(abs);
+    wrap(async ({ project, path: p, old_str, new_str, replace_all = false }) => {
+      const rootObj = resolveProjectRoot(project);
+      const abs = resolveInside(rootObj, p);
+      assertWritable(rootObj, abs);
       const original = await fs.readFile(abs, "utf8");
       const count = original.split(old_str).length - 1;
       if (count === 0) throw new Error("old_str not found");
       if (count > 1 && !replace_all) throw new Error(`old_str occurs ${count} times; make it unique or set replace_all`);
       await fs.writeFile(abs, original.split(old_str).join(new_str), "utf8");
-      return text(`Edited ${relFromRoot(abs)} (${count} replacement${count > 1 ? "s" : ""})`);
+      const label = CLOUD ? relFromRoot(rootObj, abs) : `[${rootObj.name}] ${relFromRoot(rootObj, abs)}`;
+      return text(`Edited ${label} (${count} replacement${count > 1 ? "s" : ""})`);
     })
   );
 
@@ -473,14 +648,19 @@ function buildServer() {
     {
       description: "Delete a single file (not folders).",
       annotations: { destructiveHint: true },
-      inputSchema: { path: z.string() },
+      inputSchema: {
+        project: projectParam,
+        path: z.string(),
+      },
     },
-    wrap(async ({ path: p }) => {
-      const abs = resolveInside(p);
-      assertWritable(abs);
+    wrap(async ({ project, path: p }) => {
+      const rootObj = resolveProjectRoot(project);
+      const abs = resolveInside(rootObj, p);
+      assertWritable(rootObj, abs);
       if (!(await fs.lstat(abs)).isFile()) throw new Error("Only regular files can be deleted");
       await fs.unlink(abs);
-      return text(`Deleted ${relFromRoot(abs)}`);
+      const label = CLOUD ? relFromRoot(rootObj, abs) : `[${rootObj.name}] ${relFromRoot(rootObj, abs)}`;
+      return text(`Deleted ${label}`);
     })
   );
 
@@ -488,11 +668,12 @@ function buildServer() {
     "run_command",
     {
       description:
-        "Run an allow-listed program inside the project folder, e.g. command='git', args=['status']. " +
+        "Run an allow-listed program inside a project folder, e.g. command='git', args=['status']. " +
         "No shell is used, so pass each argument separately. If it does not finish within wait_seconds it keeps " +
         "running as a background job; use job_output with the returned job_id.",
       annotations: { destructiveHint: true },
       inputSchema: {
+        project: projectParam,
         command: z.string().describe("Program name only, e.g. git, node, npm, python"),
         args: z.array(z.string()).optional().describe("Arguments, one per array item"),
         cwd: z.string().optional().describe("Sub-folder relative to project root. Default '.'"),
@@ -500,10 +681,11 @@ function buildServer() {
         timeout_seconds: z.number().min(1).max(3600).optional().describe("Kill the process after this long. Default 900"),
       },
     },
-    wrap(async ({ command, args = [], cwd = ".", wait_seconds = 20, timeout_seconds = 900 }) => {
-      const dir = resolveInside(cwd);
+    wrap(async ({ project, command, args = [], cwd = ".", wait_seconds = 20, timeout_seconds = 900 }) => {
+      const rootObj = resolveProjectRoot(project);
+      const dir = resolveInside(rootObj, cwd);
       if (!(await fs.stat(dir)).isDirectory()) throw new Error("cwd is not a folder");
-      const job = startJob({ command, args, cwd: dir, timeoutSeconds: timeout_seconds });
+      const job = startJob({ rootObj, command, args, cwd: dir, timeoutSeconds: timeout_seconds });
       await waitForJob(job, wait_seconds);
       return text(describeJob(job));
     })
@@ -550,11 +732,6 @@ function buildServer() {
 // ---------------------------------------------------------------- http
 const sha = (s) => crypto.createHash("sha256").update(s).digest();
 
-// Local mode: the secret must equal MCP_TOKEN, sent as "Authorization: Bearer <token>".
-// Cloud mode (per_user credentials): every user brings their OWN token. It arrives as "X-Bridge-Token: <token>"
-// (injected by the hosting gateway from the user's connection credential) or as "Authorization: Bearer <token>".
-// The server cannot compare it with a stored value, so it checks the format only, and uses a hash of the token as the
-// key of that user's private workspace folder and job list. The token itself is never stored, logged or passed on.
 const USER_TOKEN_RE = /^[A-Za-z0-9._~+\/=-]{32,256}$/;
 
 function tokenCandidates(req) {
@@ -566,7 +743,7 @@ function tokenCandidates(req) {
 function tokenOk(req) {
   const c = tokenCandidates(req);
   if (!CLOUD) return c.some((v) => crypto.timingSafeEqual(sha(v), sha(TOKEN)));
-  const t = c[0]; // X-Bridge-Token wins over Authorization when both are present
+  const t = c[0];
   if (!t || !USER_TOKEN_RE.test(t)) return false;
   req.workspaceId = crypto.createHash("sha256").update("claude-bridge-workspace:" + t).digest("hex").slice(0, 32);
   return true;
@@ -582,8 +759,6 @@ function auth(req, res, next) {
   deny(req, res);
 }
 
-// Cloud only: the hosting platform must be able to list the tools at deploy time without a user token.
-// Only the handshake and the tool list are open (names and schemas, no data). Every tool CALL needs a token.
 const OPEN_METHODS = new Set(["initialize", "notifications/initialized", "tools/list", "ping"]);
 function isDiscoveryOnly(body) {
   const msgs = Array.isArray(body) ? body : [body];
@@ -595,8 +770,7 @@ function authOrDiscovery(req, res, next) {
   deny(req, res);
 }
 
-// Cloud: one private workspace folder + job list per user token (folder name = hash of the token).
-const workspaces = new Map(); // workspaceId -> jobs Map
+const workspaces = new Map();
 const MAX_WORKSPACES = 500;
 function contextFor(req) {
   if (!CLOUD || !req.workspaceId) return { root: BASE_ROOT, jobs: sharedJobs };
@@ -657,8 +831,69 @@ const methodNotAllowed = (req, res) =>
 app.get("/mcp", auth, methodNotAllowed);
 app.delete("/mcp", auth, methodNotAllowed);
 
-app.listen(PORT, HOST, () => {
+let tunnelHandle = null;
+let shuttingDown = false;
+
+const httpServer = app.listen(PORT, HOST, () => {
   console.log(`claude-bridge-mcp listening on http://${HOST}:${PORT}/mcp`);
-  console.log(`project folder : ${BASE_ROOT}`);
+  if (CLOUD) {
+    console.log(`mode            : cloud (per-user workspaces at ${BASE_ROOT})`);
+  } else {
+    console.log(`projects (${ROOTS.length}):`);
+    for (let i = 0; i < ROOTS.length; i++) {
+      console.log(`  - ${ROOTS[i].name}${i === 0 ? " (default)" : ""} : ${ROOTS[i].real}`);
+    }
+  }
   console.log(`allowed commands: ${[...ALLOWED].join(", ")}`);
+
+  if (!CLOUD) {
+    tunnelHandle = startTunnel({ here, port: PORT, env: process.env });
+    tunnelState = tunnelHandle;
+    console.log("Press Ctrl+C to stop both the local server and Cloudflare tunnel.");
+  }
+});
+
+httpServer.on("error", (err) => {
+  fatal(`Could not listen on ${HOST}:${PORT}: ${err.message}`);
+});
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[shutdown] Received ${signal} - stopping Cloudflare tunnel and local server...`);
+
+  const forceExit = setTimeout(() => {
+    console.warn("[shutdown] Forced exit after timeout.");
+    process.exit(0);
+  }, 5000);
+  forceExit.unref?.();
+
+  for (const job of sharedJobs.values()) {
+    if (!job.done) killTree(job);
+  }
+  for (const jobMap of workspaces.values()) {
+    for (const job of jobMap.values()) {
+      if (!job.done) killTree(job);
+    }
+  }
+
+  const closeHttp = new Promise((resolve) => {
+    httpServer.close(() => {
+      console.log("[shutdown] Local HTTP server stopped.");
+      resolve();
+    });
+    httpServer.closeAllConnections?.();
+  });
+
+  const stopTunnel = tunnelHandle ? tunnelHandle.stop() : Promise.resolve();
+  await Promise.allSettled([closeHttp, stopTunnel]);
+  clearTimeout(forceExit);
+  process.exit(0);
+}
+
+process.on("SIGINT", () => {
+  void shutdown("SIGINT");
+});
+process.on("SIGTERM", () => {
+  void shutdown("SIGTERM");
 });
